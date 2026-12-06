@@ -1,11 +1,18 @@
 #!/usr/bin/env ruby
+# Decrypts pak files to swf/pdag, encrypts swf/pdag files to pak.
+# Supports nrec (steam, little-endian) and brec (xbla/ps3, big-endian).
+# Fixes swf file length when decrypting (fixes missing frames/assets in JPEXS).
+# Based on original nrec decryption/encryption script by ethteck (https://github.com/ethteck/castlecrashers)
+
 require 'optparse'
 require 'zip'
 require 'openssl'
 require 'pathname'
 require 'tempfile'
 require 'tmpdir'
-require 'mkmf'
+require 'fileutils'
+
+OpenSSL::Provider.load('legacy')
 
 KEYSTRINGS = [
   "\x1b\xbf\x18\xcc\x86\x5d\xf4\x25\x07\xc3\xe5\xb3\xb9\x04\x5a\x14\xd7\xfc\x4c\x86\x8d\x4a\xcb\x8f".b,
@@ -20,6 +27,9 @@ KEYSWAPINDEXES = [
   [0, 9, 12, 16],
   [5, 6, 11, 14]
 ].freeze
+
+# nrec is little-endian ('V'), brec is big-endian ('N')
+ENDIAN = { nrec: 'V', brec: 'N' }.freeze
 
 def unzipFile(inFile)
   Zip::File.open(inFile) do |zip|
@@ -57,31 +67,29 @@ def getBlowfishKey(name,dataLength)
   key.pack('C*')
 end
 
-def blowfishCrypt(name,data,mode)
-  key = getBlowfishKey(name,data.length)
-  OpenSSL::Provider.load('legacy')
+# Reverse bytes within each 32-bit half of an 8-byte block, bridging the
+# game's little-endian word order and OpenSSL's big-endian word order.
+def swapBlowfishWords(block)
+  bytes = block.bytes
+  (bytes[0,4].reverse + bytes[4,4].reverse).pack('C*')
+end
+
+def blowfishEcb(data,key,encrypt)
   cipher = OpenSSL::Cipher.new('bf-ecb')
-  if mode == 'encrypt'
-    cipher.encrypt
-  else
-    cipher.decrypt
-  end
+  encrypt ? cipher.encrypt : cipher.decrypt
   cipher.key_len = key.length
   cipher.key = key
   cipher.padding = 0
-  # encrypt data in 8-byte blocks with 32-bit word byte reversal
-  encrypted = ''
+  out = ''.b
   (0...(data.length / 8)).each do |i|
-    block = data[i * 8, 8]
-    # reverse bytes within each 32-bit word
-    blockBytes = block.bytes
-    blockLe = (blockBytes[0,4].reverse + blockBytes[4,4].reverse).pack('C*')
-    encryptedBlock = cipher.update(blockLe)
-    # reverse output bytes within each 32-bit word
-    encryptedBlockBytes = encryptedBlock.bytes
-    encrypted << (encryptedBlockBytes[0,4].reverse + encryptedBlockBytes[4,4].reverse).pack('C*')
+    out << swapBlowfishWords(cipher.update(swapBlowfishWords(data[i * 8, 8])))
   end
-  encrypted
+  out << cipher.final
+  out
+end
+
+def blowfishCrypt(name,data,mode)
+  blowfishEcb(data,getBlowfishKey(name,data.length),mode == 'encrypt')
 end
 
 def calcChecksum(data)
@@ -101,11 +109,11 @@ def validateChecksum(data)
   abort format('error: checksum mismatch: %<ck1>08X != %<ck2>08X',ck1:ck1,ck2:ck2) if ck1 != ck2
 end
 
-def buildHeaderNrec(data)
+def buildHeader(data,magic,fmt)
   ret = Array.new(0x80,0)
-  ret[0,4] = '6KOC'.bytes
-  ret[0x10,4] = [data.bytesize].pack('V').bytes
-  ret[0x14,4] = [0x80].pack('V').bytes
+  ret[0,4] = magic.bytes
+  ret[0x10,4] = [data.bytesize].pack(fmt).bytes
+  ret[0x14,4] = [0x80].pack(fmt).bytes
   ret.pack('C*')
 end
 
@@ -127,37 +135,39 @@ def buildFooterNrec(data)
   ret.pack('C*')
 end
 
-def decryptSwfNrec(data)
-  size = data[0x10,4].unpack1('V')
-  offset = data[0x14,4].unpack1('V')
+# Slice the swf payload out of a decrypted image using its header.
+def sliceSwf(data,fmt)
+  size = data[0x10,4].unpack1(fmt)
+  offset = data[0x14,4].unpack1(fmt)
   data[offset,size]
+end
+
+# Remove "CD" bytes and everything after, then fix the swf header length.
+def stripCdTags(swfData,fmt)
+  pattern = [0x40,0x00,0x00,0x00,0xCD].pack('C*').force_encoding('ASCII-8BIT')
+  swfData.force_encoding('ASCII-8BIT')
+  cdIndex = swfData.rindex(pattern)
+  swfData = swfData[0,cdIndex + 4] if cdIndex
+  # update swf header file length
+  newLength = swfData.length
+  swfData[0,4] + [newLength].pack(fmt) + swfData[8..]
 end
 
 def decryptNrec(inFile,outDir)
   puts "decrypting #{File.basename(inFile)} (nrec)"
   name, inputData = unzipFile(inFile)
   decrypted = blowfishCrypt(name,inputData,'decrypt')
-  # sanity checks: validate checksum, confirm we can properly rebuild the footer
+  # sanity check: validate checksum
   validateChecksum(decrypted)
-  swfData = decryptSwfNrec(decrypted)
-  newSwfData = swfData
+  swfData = stripCdTags(sliceSwf(decrypted,ENDIAN[:nrec]),ENDIAN[:nrec])
 
-  # remove "CD" bytes and everything after
-  pattern = [0x40,0x00,0x00,0x00,0xCD].pack('C*').force_encoding('ASCII-8BIT')
-  newSwfData.force_encoding('ASCII-8BIT')
-  cdIndex = newSwfData.rindex(pattern)
-  newSwfData = newSwfData[0,cdIndex + 4] if cdIndex
-  # update swf header file length
-  newLength = newSwfData.length
-  newSwfData = newSwfData[0,4] + [newLength].pack('V') + newSwfData[8..]
-
-  File.write(File.join(outDir,"#{name.split('.')[0]}.swf"),newSwfData,mode:'wb')
+  File.write(File.join(outDir,"#{name.split('.')[0]}.swf"),swfData,mode:'wb')
 end
 
 def encryptNrec(inFile,outDir)
   puts "encrypting #{File.basename(inFile)} (nrec)"
   swfData = File.binread(inFile)
-  preData = buildHeaderNrec(swfData) + swfData
+  preData = buildHeader(swfData,'6KOC',ENDIAN[:nrec]) + swfData
   preData += buildFooterNrec(preData)
   checksum = calcChecksum(preData)
   preData[-4,4] = [checksum].pack('V')
@@ -165,14 +175,6 @@ def encryptNrec(inFile,outDir)
   encrypted = blowfishCrypt(archiveName,preData,'encrypt')
   zipPath = outDir + "/#{File.basename(inFile, '.*').downcase}.pak"
   zipFile(zipPath,archiveName,encrypted)
-end
-
-def buildHeaderBrec(data)
-  ret = Array.new(0x80,0)
-  ret[0,4] = 'COK6'.bytes
-  ret[0x10,4] = [data.bytesize].pack('N').bytes
-  ret[0x14,4] = [0x80].pack('N').bytes
-  ret.pack('C*')
 end
 
 def buildFooterBrec(data)
@@ -185,32 +187,17 @@ def buildFooterBrec(data)
   ret.pack('C*')
 end
 
-def decryptSwfBrec(data)
-  size = data[0x10,4].unpack1('N')
-  offset = data[0x14,4].unpack1('N')
-  data[offset,size]
-end
-
 def decryptBrec(inFile,outDir)
   puts "decrypting #{File.basename(inFile)} (brec)"
   name, inputData = unzipFile(inFile)
-  swfData = decryptSwfBrec(inputData)
-  newSwfData = swfData
-  # remove "CD" bytes and everything after
-  pattern = [0x40,0x00,0x00,0x00,0xCD].pack('C*').force_encoding('ASCII-8BIT')
-  newSwfData.force_encoding('ASCII-8BIT')
-  cdIndex = newSwfData.rindex(pattern)
-  newSwfData = newSwfData[0,cdIndex + 4] if cdIndex
-  # update swf header file length
-  newLength = newSwfData.length
-  newSwfData = newSwfData[0,4] + [newLength].pack('N') + newSwfData[8..]
-  File.write(File.join(outDir,"#{name.split('.')[0]}.swf"),newSwfData,mode:'wb')
+  swfData = stripCdTags(sliceSwf(inputData,ENDIAN[:brec]),ENDIAN[:brec])
+  File.write(File.join(outDir,"#{name.split('.')[0]}.swf"),swfData,mode:'wb')
 end
 
 def encryptBrec(inFile,outDir)
   puts "encrypting #{File.basename(inFile)} (brec)"
   swfData = File.binread(inFile)
-  preData = buildHeaderBrec(swfData) + swfData
+  preData = buildHeader(swfData,'COK6',ENDIAN[:brec]) + swfData
   preData += buildFooterBrec(preData)
   archiveName = "#{File.basename(inFile,'.swf').upcase}.COK6.BREC"
   zipPath = outDir + "/#{File.basename(inFile, '.*').downcase}.pak"

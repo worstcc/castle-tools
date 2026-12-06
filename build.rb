@@ -2,7 +2,6 @@
 
 require 'English'
 require 'digest'
-require 'find'
 require 'git'
 require 'json'
 require 'optparse'
@@ -10,8 +9,6 @@ require 'parallel'
 require 'securerandom'
 require 'seven_zip_ruby'
 require 'tmpdir'
-
-# TODO: speedup: only sync unsynced files, add directory input to convertAudio script
 
 usage = "usage: #{File.basename($PROGRAM_NAME)} [options] [source directory] [output directory]"
 options = {}
@@ -101,12 +98,16 @@ buildJson = JSON.parse(File.read(buildFile)) if File.exist?(buildFile)
 if Dir.exist?(SWFDIR)
   SWFFILES = Dir.glob(File.join(SWFDIR,'*.swf'))
 
-  hashFiles = []
-  hashFiles << Dir.glob(File.join(SWFDIR,'*.swf')).sort.map { |file| File.read(file) }.join
-  hashFiles << Dir.glob(File.join(AUDIODIR,'*.{mp3,flac,ogg,aac,m4a,wav,opus}')).sort.map { |file| File.read(file) }.join if Dir.exist?(AUDIODIR)
-  hashFiles << Dir.glob(File.join(FONTSDIR,'*.{fnt,dds}')).sort.map { |file| File.read(file) }.join if Dir.exist?(FONTSDIR)
+  digest = Digest::SHA256.new
+  hashGroups = [Dir.glob(File.join(SWFDIR,'*.swf')).sort]
+  hashGroups << Dir.glob(File.join(AUDIODIR,'*.{mp3,flac,ogg,aac,m4a,wav,opus}')).sort if Dir.exist?(AUDIODIR)
+  hashGroups << Dir.glob(File.join(FONTSDIR,'*.{fnt,dds}')).sort if Dir.exist?(FONTSDIR)
+  hashGroups.each_with_index do |files,index|
+    digest.update('|') if index.positive?
+    files.each { |file| digest.update(File.binread(file)) }
+  end
 
-  FILEHASH = Digest::SHA256.hexdigest(hashFiles.join('|'))
+  FILEHASH = digest.hexdigest
   srand(FILEHASH.to_i)
 end
 
@@ -204,20 +205,47 @@ def truncatePath(path)
   path.sub("#{SRCDIR}/",'')
 end
 
+def scriptHash(dir)
+  digest = Digest::SHA256.new
+  Dir.glob(File.join(dir,'**','*.as')).sort.each { |file| digest.update(File.read(file)) }
+  digest.hexdigest
+end
+
+def scriptsUnchanged?(swfFile,metadataFile)
+  metadata = JSON.parse(File.read(metadataFile))
+  return false unless metadata['swfHash'] == Digest::SHA256.file(swfFile).hexdigest
+
+  metadata['scriptHash'] == scriptHash(File.dirname(metadataFile))
+rescue JSON::ParserError, Errno::ENOENT
+  false
+end
+
+def mergeScriptStructure(originalMetadata,metadataFile)
+  return originalMetadata unless originalMetadata
+
+  synced = JSON.parse(File.read(metadataFile))
+  structure = synced['scriptStructure']
+  return originalMetadata unless structure
+
+  original = JSON.parse(originalMetadata)
+  return originalMetadata if original['scriptStructure'] == structure
+
+  original['scriptStructure'] = structure
+  JSON.pretty_generate(original)
+rescue JSON::ParserError, Errno::ENOENT
+  originalMetadata
+end
+
 def processBsps!
   return unless Dir.exist?(SWFSRCDIR)
   return unless Dir.exist?(SWFDIR)
 
-  bspList = []
+  bspFiles = {}
 
   # collect bsp names
-  Find.find(SWFSRCDIR).each do |file|
-    next unless File.file?(file)
-
-    File.readlines(file).each do |line|
-      next unless line =~ /f_BSPLoadLevel\("\$?([\w-]+)"\)/
-
-      bspName = Regexp.last_match(1)
+  Dir.glob(File.join(SWFSRCDIR,'**','*.as')).sort.each do |file|
+    File.read(file).scan(/f_BSPLoadLevel\("\$?([\w-]+)"\)/) do |match|
+      bspName = match[0]
       # "vanilla" bsps: starts with "bsp", id 1-61, optional letter a-d
       # exclude these by default to prevent unnecessary bsp building (edits of vanilla levels)
       next if bspName =~ /^bsp([1-9]|[1-5][0-9]|6[01])([a-d])?$/ && !VANILLABSPS.include?(bspName)
@@ -227,9 +255,10 @@ def processBsps!
 
       next if OPTIONS[:public] && DEVONLYFILES.include?(bspName)
 
-      bspList << [bspName,file] unless bspList.any? { |name,_| name == bspName }
+      bspFiles[bspName] ||= file
     end
   end
+  bspList = bspFiles.to_a
   return if bspList.empty? && !BLANKBSP
 
   puts 'creating bsps...'
@@ -284,7 +313,6 @@ def processSwfs!
     FileUtils.mkdir(levelsDir)
   end
 
-  syncingMessage = nil
   modifiedSwfs = {}
 
   SWFFILES.each do |swfFile|
@@ -304,13 +332,6 @@ def processSwfs!
     scriptsDir = File.dirname(metadataFile)
     next unless Dir.exist?(scriptsDir)
 
-    if syncingMessage.nil?
-      puts 'syncing swf scripts...'
-      syncingMessage = true
-    end
-
-    puts "syncing #{swfName}"
-
     modifiedScripts = {}
     originalMetadata = nil
     devBlocks = 0
@@ -321,7 +342,10 @@ def processSwfs!
       # perform script substitutions
       Dir.glob(File.join(scriptsDir,'**','*.as')).each do |file|
         original = File.read(file)
+        next unless original.include?('BUILD:')
+
         modified = original
+        lineChanged = false
 
         # public mode: remove dev only blocks
         if OPTIONS[:public]
@@ -339,11 +363,13 @@ def processSwfs!
             if nextLine =~ /".*\$MODINFO.*"/
               lines[i + 1] = nextLine.gsub('$MODINFO',MODINFOSTRING)
               modInfoCount += 1
+              lineChanged = true
             end
           elsif OPTIONS[:modTester] && line.strip.include?('// BUILD: MOD TESTER')
             if nextLine =~ /".*\$MODTESTER.*"/
               lines[i + 1] = nextLine.gsub('$MODTESTER',OPTIONS[:modTester])
               modTesterCount += 1
+              lineChanged = true
             end
           elsif line.strip.include?('// BUILD: RANDOM')
             if nextLine =~ /"s*\$RANDOM\((\d+)\)\s*"/
@@ -351,6 +377,7 @@ def processSwfs!
               if randomVal.positive?
                 lines[i + 1] = nextLine.gsub(/"s*\$RANDOM\((\d+)\)\s*"/,rand(1..randomVal).to_s)
                 randomCount += 1
+                lineChanged = true
               else
                 warn '(swf) not substituting non-positive random value'
               end
@@ -358,17 +385,23 @@ def processSwfs!
           end
         end
 
-        modified = lines.join("\n") if modInfoCount.positive? || modTesterCount.positive? || randomCount.positive?
+        modified = lines.join("\n") if lineChanged
 
         next unless modified != original
 
         File.write(file,modified)
         modifiedScripts[file] = original
-        originalMetadata = File.read(metadataFile)
-        originalSwf = File.read(swfFile)
-        modifiedSwfs[swfFile] = originalSwf
       end
     end
+
+    unless modifiedScripts.empty?
+      originalMetadata = File.read(metadataFile)
+      modifiedSwfs[swfFile] = File.read(swfFile)
+    end
+
+    next if modifiedScripts.empty? && scriptsUnchanged?(swfFile,metadataFile)
+
+    puts "syncing #{swfName}"
 
     if system(RbConfig.ruby,SYNCSCRIPTSRB,swfFile,scriptsDir,out: File::NULL,err: File::NULL)
       puts "(swf) removed #{devBlocks} dev code block(s) from #{swfName}" if devBlocks.positive?
@@ -383,7 +416,7 @@ def processSwfs!
     modifiedScripts.each do |file,original|
       File.write(file,original)
     end
-    File.write(metadataFile,originalMetadata) unless originalMetadata.nil?
+    File.write(metadataFile,mergeScriptStructure(originalMetadata,metadataFile)) unless originalMetadata.nil?
   end
 
   exit 0 if OPTIONS[:sync]
@@ -399,9 +432,14 @@ def processSwfs!
     FileUtils.mv(pakFile,outDir)
   end
 
-  # restore modified swfs
-  modifiedSwfs.each do |swfFile,originalContent|
-    File.write(swfFile,originalContent)
+  # generate dependent artifacts (e.g. bsps) while synced swfs are still in place
+  begin
+    yield if block_given?
+  ensure
+    # restore modified swfs
+    modifiedSwfs.each do |swfFile,originalContent|
+      File.write(swfFile,originalContent)
+    end
   end
 end
 
@@ -429,13 +467,15 @@ def processAudio!
   FileUtils.mkdir(musicDir)
   FileUtils.mkdir(soundsDir)
 
-  Parallel.each(audioFiles,in_threads: Etc.nprocessors) do |audioFile|
-    filename = File.basename(audioFile)
-    if filename =~ /sound|sfx/i
-      system(RbConfig.ruby,CONVERTAUDIORB,audioFile,soundsDir)
-    else
-      system(RbConfig.ruby,CONVERTAUDIORB,audioFile,musicDir)
-    end
+  soundsPattern = '(?i)sound|sfx'
+  soundFiles = audioFiles.select { |file| File.basename(file).match?(/sound|sfx/i) }
+  musicFiles = audioFiles - soundFiles
+
+  unless soundFiles.empty?
+    system(RbConfig.ruby,CONVERTAUDIORB,'--include',soundsPattern,AUDIODIR,soundsDir)
+  end
+  unless musicFiles.empty?
+    system(RbConfig.ruby,CONVERTAUDIORB,'--exclude',soundsPattern,AUDIODIR,musicDir)
   end
 end
 
@@ -465,8 +505,7 @@ if OPTIONS[:sync]
   processSwfs!
 else
   processFonts!
-  processBsps!
-  processSwfs!
+  processSwfs! { processBsps! }
   processAudio!
   archive!
   puts "done (#{BUILDFILE})"

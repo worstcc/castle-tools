@@ -20,12 +20,15 @@ def movePak(file,dir)
   puts fileName
 end
 
+def cryptCommand(cryptRb,options)
+  command = [RbConfig.ruby,cryptRb.to_s]
+  command << '-b' if options[:brec]
+  command << '-e'
+  command
+end
+
 def processFile(input,inputDir,gameDir,cryptRb,options)
-  if options[:brec]
-    system(RbConfig.ruby,cryptRb.to_s,'-eb',input,inputDir)
-  else
-    system(RbConfig.ruby,cryptRb.to_s,'-e',input,inputDir)
-  end
+  system(*cryptCommand(cryptRb,options),input,inputDir)
   pak = File.join(File.dirname(input),"#{File.basename(input,'.swf').downcase}.pak")
   movePak(pak,gameDir) if File.exist?(pak)
 end
@@ -65,8 +68,9 @@ unless options[:skipSwf]
   if File.directory?(input)
     children = Dir.glob(File.join(input,'*.swf')).reject { |file| File.directory?(file) }
     abort 'error: no swf files found in input directory' if children.empty?
-    children.each do |file|
-      processFile(file,input,gameDir,cryptRb,options)
+    system(*cryptCommand(cryptRb,options),input,input)
+    Dir.glob(File.join(input,'*.pak')).reject { |file| File.directory?(file) }.each do |file|
+      movePak(file,gameDir)
     end
   else
     abort 'error: input file is not a swf' unless input.downcase.end_with?('.swf')

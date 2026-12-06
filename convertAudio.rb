@@ -1,6 +1,9 @@
 #!/usr/bin/env ruby
 
+require 'etc'
+require 'fileutils'
 require 'optparse'
+require 'parallel'
 require 'tempfile'
 
 usage = "usage: #{File.basename($PROGRAM_NAME)} [options] [input file/directory] [output directory]"
@@ -9,6 +12,16 @@ OptionParser.new do |opts|
   opts.banner = usage
   opts.on('-i','--ima4','convert to ima4 format instead of xma') { options[:ima4] = 'ima4' }
   opts.on('-bBITRATE','--bitrate BITRATE',Integer,'audio bitrate in bps (valid: 32000,64000,96000 [default],192000)') { |bitrate| options[:bitrate] = bitrate }
+  opts.on('--include REGEX',String,'directory input: only convert files matching REGEX') do |pattern|
+    options[:include] = Regexp.new(pattern)
+  rescue RegexpError
+    abort "error: invalid include regex '#{pattern}'"
+  end
+  opts.on('--exclude REGEX',String,'directory input: skip files matching REGEX') do |pattern|
+    options[:exclude] = Regexp.new(pattern)
+  rescue RegexpError
+    abort "error: invalid exclude regex '#{pattern}'"
+  end
 end.parse!
 abort usage if ARGV.length != 2
 
@@ -36,31 +49,48 @@ abort 'error: ffmpeg is not installed' unless commandExists?('ffmpeg')
 abort 'error: wine is not installed' if RbConfig::CONFIG['host_os'] =~ /linux/ && (!commandExists?('wine') || !commandExists?('winepath'))
 
 def convert(file)
-  tempWav = Tempfile.new([File.basename(file,'.*'),'.wav'])
-  system('ffmpeg','-y','-nostdin','-i',file,'-ar','44100','-c:a','pcm_s32le',tempWav.path,out: File::NULL,err: File::NULL) || return
   basename = File.basename(file,'.*')
-  case MODE
-  when 'xma'
-    puts "converting #{File.basename(file)} (xma)"
-    cmd = if RbConfig::CONFIG['host_os'] =~ /linux/
-            ['wine',XWMAENCODE,'-b',BITRATE.to_s,`(winepath -w #{tempWav.path} 2>/dev/null)`.strip,`(winepath -w "#{File.join(OUTPUTDIR,"#{basename}.xma")}" 2>/dev/null)`.strip]
-          else
-            [XWMAENCODE,'-b',BITRATE.to_s,tempWav.path,File.join(OUTPUTDIR,"#{basename}.xma").to_s]
-          end
-    system(*cmd,out: File::NULL,err: File::NULL)
-  when 'ima4'
-    puts "converting #{File.basename(file)} (ima4)"
-    sampleRate = [BITRATE / 2,44100].min
-    aiff = "#{basename}.aiff"
-    FileUtils.mv(aiff,File.join(OUTPUTDIR,"#{basename}.ima4")) if system('ffmpeg','-y','-i',tempWav.path,'-ar',sampleRate.to_s,'-c:a','adpcm_ima_qt',aiff,out: File::NULL,err: File::NULL)
+  extension = MODE == 'xma' ? 'xma' : 'ima4'
+  outPath = File.join(OUTPUTDIR,"#{basename}.#{extension}")
+
+  tempWav = Tempfile.new([basename,'.wav'])
+  begin
+    system('ffmpeg','-y','-nostdin','-i',file,'-ar','44100','-c:a','pcm_s32le',tempWav.path,out: File::NULL,err: File::NULL) || return
+    case MODE
+    when 'xma'
+      puts "converting #{File.basename(file)} (xma)"
+      cmd = if RbConfig::CONFIG['host_os'] =~ /linux/
+              winePaths = IO.popen(['winepath','-w',tempWav.path,outPath],err: File::NULL,&:read).lines.map(&:strip)
+              return if winePaths.length < 2
+
+              ['wine',XWMAENCODE,'-b',BITRATE.to_s,*winePaths]
+            else
+              [XWMAENCODE,'-b',BITRATE.to_s,tempWav.path,outPath]
+            end
+      system(*cmd,out: File::NULL,err: File::NULL)
+    when 'ima4'
+      puts "converting #{File.basename(file)} (ima4)"
+      sampleRate = [BITRATE / 2,44100].min
+      aiff = Tempfile.new([basename,'.aiff'])
+      if system('ffmpeg','-y','-i',tempWav.path,'-ar',sampleRate.to_s,'-c:a','adpcm_ima_qt',aiff.path,out: File::NULL,err: File::NULL)
+        aiff.close
+        FileUtils.mv(aiff.path,outPath)
+      else
+        aiff.close!
+      end
+    end
+  ensure
+    tempWav.close!
   end
 end
 
 formats = %w[mp3 flac ogg aac m4a wav opus]
 if File.directory?(input)
-  children = formats.flat_map { |extension| Dir.glob(File.join(input,"*\.#{extension}")) }
+  children = formats.flat_map { |extension| Dir.glob(File.join(input,"*\.#{extension}")) }.sort
+  children.select! { |file| File.basename(file).match?(options[:include]) } if options[:include]
+  children.reject! { |file| File.basename(file).match?(options[:exclude]) } if options[:exclude]
   abort 'error: no audio files found in input directory' if children.empty?
-  children.each do |file|
+  Parallel.each(children,in_threads: Etc.nprocessors) do |file|
     convert(file)
   end
 else

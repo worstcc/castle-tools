@@ -67,11 +67,11 @@ def getBlowfishKey(name,dataLength)
   key.pack('C*')
 end
 
-# Reverse bytes within each 32-bit half of an 8-byte block, bridging the
-# game's little-endian word order and OpenSSL's big-endian word order.
-def swapBlowfishWords(block)
-  bytes = block.bytes
-  (bytes[0,4].reverse + bytes[4,4].reverse).pack('C*')
+# Reverse bytes within each 32-bit word, bridging the game's little-endian
+# word order and OpenSSL's big-endian word order. ECB blocks are independent,
+# so the whole buffer can be converted in one pass.
+def swapBlowfishWords(data)
+  data.unpack('V*').pack('N*')
 end
 
 def blowfishEcb(data,key,encrypt)
@@ -80,12 +80,9 @@ def blowfishEcb(data,key,encrypt)
   cipher.key_len = key.length
   cipher.key = key
   cipher.padding = 0
-  out = ''.b
-  (0...(data.length / 8)).each do |i|
-    out << swapBlowfishWords(cipher.update(swapBlowfishWords(data[i * 8, 8])))
-  end
+  out = cipher.update(swapBlowfishWords(data))
   out << cipher.final
-  out
+  swapBlowfishWords(out)
 end
 
 def blowfishCrypt(name,data,mode)
@@ -290,8 +287,22 @@ extensionsError = options[:encrypt] ? 'swf/pdag' : 'pak'
 if File.directory?(input)
   children = Dir.glob(File.join(input,"*#{extensions}")).reject { |file| File.directory?(file) }
   abort "error: no #{extensionsError} files found in input directory" if children.empty?
-  children.each do |file|
-    processFile(file,outputDir,options)
+  if children.length > 1
+    require 'etc'
+    require 'parallel'
+    if Process.respond_to?(:fork) && !RUBY_PLATFORM.include?('java')
+      Parallel.each(children,in_processes: Etc.nprocessors) do |file|
+        processFile(file,outputDir,options)
+      end
+    else
+      Parallel.each(children,in_threads: Etc.nprocessors) do |file|
+        processFile(file,outputDir,options)
+      end
+    end
+  else
+    children.each do |file|
+      processFile(file,outputDir,options)
+    end
   end
 else
   abort "error: input file is not a #{extensionsError}" unless input.downcase.end_with?(*(options[:encrypt] ? ['.swf','.pdag'] : ['.pak']))

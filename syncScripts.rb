@@ -1,6 +1,7 @@
 #!/usr/bin/env ruby
 require 'optparse'
 require 'pathname'
+require 'set'
 require 'tempfile'
 require 'json'
 require 'digest'
@@ -12,12 +13,13 @@ def readMetadata(dir)
   JSON.parse(File.read(metaFile))
 end
 
-def writeMetadata(dir,swfFilename,swfHash,scriptHash)
+def writeMetadata(dir,swfFilename,swfHash,scriptHash,scriptStructure)
   metaFile = File.join(dir,'metadata.json')
   File.write(metaFile,JSON.pretty_generate({
                                              swfFilename: swfFilename,
                                              swfHash: swfHash,
-                                             scriptHash: scriptHash
+                                             scriptHash: scriptHash,
+                                             scriptStructure: scriptStructure
                                            }))
 end
 
@@ -55,11 +57,8 @@ def jaccard(a,b)
   (a & b).size.to_f / (a | b).size
 end
 
-def multiSetJaccard(a,b)
-  return 0.0 if a.empty? || b.empty?
-
-  fa = a.tally
-  fb = b.tally
+def multiSetJaccard(fa,fb)
+  return 0.0 if fa.empty? || fb.empty?
 
   keys = fa.keys | fb.keys
 
@@ -88,6 +87,26 @@ def preProcessScript(file)
                .gsub(/var\s+\w+[^;]*;/, '')
 
   { raw: content, clean: noComments, tokens: normalized.scan(/\b[a-zA-Z_]\w*|\d+\b/) }
+end
+
+# Precompute every value similarity() needs so candidate scoring does not
+# rescan the same script for every comparison.
+def prepareScript(file)
+  data = preProcessScript(file)
+  raw = data[:raw]
+  clean = data[:clean]
+  tokens = data[:tokens]
+
+  {
+    tokens: tokens,
+    tokenTally: tokens.tally,
+    clipEvent: clipEventTypeFrom(raw),
+    blank: clean.strip.empty?,
+    bigrams: tokenBigrams(tokens).to_set,
+    signatures: functionSignaturesFrom(clean),
+    anchors: anchorsFrom(raw),
+    strings: stringLiteralsFrom(raw)
+  }
 end
 
 def functionSignaturesFrom(clean)
@@ -128,35 +147,25 @@ end
 
 def similarity(pA,pB)
   # abort on script type mismatch
-  clipEventTypeA = clipEventTypeFrom(pA[:raw])
-  clipEventTypeB = clipEventTypeFrom(pB[:raw])
-  return 0.0 if clipEventTypeA && clipEventTypeB && clipEventTypeA != clipEventTypeB
+  return 0.0 if pA[:clipEvent] && pB[:clipEvent] && pA[:clipEvent] != pB[:clipEvent]
 
   # blank handling (directional)
-  blankA = pA[:clean].strip.empty?
-  blankB = pB[:clean].strip.empty?
+  blankA = pA[:blank]
+  blankB = pB[:blank]
   return 0.0 if blankA && !blankB
   return 0.2 if !blankA && blankB
   return 0.2 if blankA && blankB
 
-  tokensA = pA[:tokens]
-  tokensB = pB[:tokens]
-  tokenScore = multiSetJaccard(tokensA,tokensB)
+  tokenScore = multiSetJaccard(pA[:tokenTally],pB[:tokenTally])
+  bigramScore = jaccard(pA[:bigrams],pB[:bigrams])
+  signatureScore = jaccard(pA[:signatures],pB[:signatures])
 
-  bigramsA = tokenBigrams(tokensA).to_set
-  bigramsB = tokenBigrams(tokensB).to_set
-  bigramScore = jaccard(bigramsA,bigramsB)
-
-  signaturesA = functionSignaturesFrom(pA[:clean])
-  signaturesB = functionSignaturesFrom(pB[:clean])
-  signatureScore = jaccard(signaturesA,signaturesB)
-
-  anchorsA = anchorsFrom(pA[:raw])
-  anchorsB = anchorsFrom(pB[:raw])
+  anchorsA = pA[:anchors]
+  anchorsB = pB[:anchors]
   anchorScore = anchorsA.empty? && anchorsB.empty? ? 0.0 : jaccard(anchorsA,anchorsB)
 
-  stringsA = stringLiteralsFrom(pA[:raw])
-  stringsB = stringLiteralsFrom(pB[:raw])
+  stringsA = pA[:strings]
+  stringsB = pB[:strings]
   stringScore = stringsA.empty? && stringsB.empty? ? 0.0 : jaccard(stringsA,stringsB)
 
   0.35 * tokenScore + 0.25 * bigramScore + 0.15 * signatureScore + 0.1 * anchorScore + 0.1 * stringScore
@@ -208,6 +217,8 @@ end
 swfFilename = File.basename(swf)
 swfHash = Digest::SHA256.file(swf).hexdigest
 
+currentMetadata = nil
+structureMatches = false
 unless options[:forceSync]
   currentMetadata = readMetadata(dir)
   if currentMetadata
@@ -217,6 +228,8 @@ unless options[:forceSync]
       warn 'swf & scripts are unchanged, skipping sync'
       exit 0
     end
+    structureMatches = currentMetadata['swfHash'] == swfHash &&
+                       currentMetadata['scriptStructure'] == structureFingerprint(dir)
   end
 end
 
@@ -242,69 +255,55 @@ system(ffdec,'-swfProfile','castle_crashers','-timeout','9999','-exportTimeout',
 
 # sync
 unless options[:skipStructure]
-  tempDir = Dir.mktmpdir
-  system(ffdec,'-swfProfile','castle_crashers','-timeout','9999','-exportTimeout','9999','-export','script',tempDir.to_s,swf.to_s,out: File::NULL,err: File::NULL)
+  if structureMatches
+    # script structure matches the last synced swf, so import current scripts directly
+  else
+    tempDir = Dir.mktmpdir
+    system(ffdec,'-swfProfile','castle_crashers','-timeout','9999','-exportTimeout','9999','-export','script',tempDir.to_s,swf.to_s,out: File::NULL,err: File::NULL)
 
-  currentScripts = collectScripts(File.join(dir,'scripts'))
-  tempScripts = collectScripts(File.join(tempDir,'scripts'))
-  currentStructure = structureFingerprint(dir)
-  tempStructure = structureFingerprint(tempDir)
-  structureIdentical = currentStructure == tempStructure
-  if structureIdentical
+    currentScripts = collectScripts(File.join(dir,'scripts'))
+    tempScripts = collectScripts(File.join(tempDir,'scripts'))
+
     currentScripts.each do |type,sources|
       targets = tempScripts[type]
       next unless targets && !targets.empty?
 
-      sortedSources = sources.sort
-      sortedTargets = targets.sort
-
-      # build lookup map
-      targetMap = {}
-      sortedTargets.each do |target|
-        targetMap[relPath(target,tempDir)] = target
-      end
+      sourceByPath = {}
+      sources.each { |source| sourceByPath[relPath(source,dir)] = source }
+      targetByPath = {}
+      targets.each { |target| targetByPath[relPath(target,tempDir)] = target }
 
       used = {}
-      sortedSources.each do |source|
-        sourceRelative = relPath(source,dir)
-        destination = targetMap[sourceRelative]
-        next if destination.nil? || used[destination]
+      sourceByPath.each do |relative,source|
+        destination = targetByPath[relative]
+        next unless destination
 
         FileUtils.cp(source,destination)
         used[destination] = true
       end
-    end
-  else
-    currentData = {}
-    tempData = {}
+      remainingSources = sources.reject { |source| targetByPath.key?(relPath(source,dir)) }
+      next if remainingSources.empty?
 
-    currentScripts.values.flatten.each do |file|
-      currentData[file] = preProcessScript(file)
-    end
-    tempScripts.values.flatten.each do |file|
-      tempData[file] = preProcessScript(file)
-    end
+      remainingTargets = targets.reject { |target| used[target] }
+      sourceData = {}
+      remainingSources.each { |source| sourceData[source] = prepareScript(source) }
+      targetData = {}
+      remainingTargets.each { |target| targetData[target] = prepareScript(target) }
 
-    currentScripts.each do |type,sources|
-      targets = tempScripts[type]
-      next unless targets && !targets.empty?
-
-      sortedSources = sources.sort
-      sortedTargets = targets.sort
-
-      used = {}
+      sortedSources = remainingSources.sort
+      sortedTargets = remainingTargets.sort
 
       sortedSources.each do |source|
         best = nil
         bestScore = -1.0
 
-        lengthA = currentData[source][:tokens].length
+        lengthA = sourceData[source][:tokens].length
 
         # prune candidates by size ratio
         candidates = sortedTargets.select do |destination|
           next false if used[destination]
 
-          lengthB = tempData[destination][:tokens].length
+          lengthB = targetData[destination][:tokens].length
           next false if lengthA.zero? || lengthB.zero?
 
           ratio = lengthA > lengthB ? lengthA.to_f / lengthB : lengthB.to_f / lengthA
@@ -312,7 +311,7 @@ unless options[:skipStructure]
         end
 
         candidates.each do |destination|
-          score = similarity(currentData[source],tempData[destination])
+          score = similarity(sourceData[source],targetData[destination])
 
           if score > bestScore
             best = destination
@@ -332,13 +331,13 @@ unless options[:skipStructure]
         used[best] = true
       end
     end
+    FileUtils.rm_rf(dir)
+    FileUtils.mv(tempDir,dir)
   end
-  FileUtils.rm_rf(dir)
-  FileUtils.mv(tempDir,dir)
 end
 
 abort 'error: scripts failed to import due to syntax error(s)' unless system(ffdec,'-swfProfile','castle_crashers','-importScript',swf.to_s,swf.to_s,File.join(dir,'scripts'))
 
 newSwfHash = Digest::SHA256.file(swf).hexdigest
 scriptHash = hashScripts(dir)
-writeMetadata(dir,swfFilename,newSwfHash,scriptHash)
+writeMetadata(dir,swfFilename,newSwfHash,scriptHash,structureFingerprint(dir))

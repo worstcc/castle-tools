@@ -198,7 +198,6 @@ usage = "usage: #{File.basename($PROGRAM_NAME)} [options] [swf] [scripts directo
 options = {}
 OptionParser.new do |opts|
   opts.banner = usage
-  opts.on('-s','--skipStructure','don\'t sync script structure (useful for huge scripts like main.swf)') { options[:skipStructure] = true }
   opts.on('-f','--forceSync','force syncing if swf is different/scripts are unchanged (use when swf is renamed)') { options[:forceSync] = true }
 end.parse!
 abort usage if ARGV.length != 2
@@ -254,86 +253,84 @@ abort 'error: jpexs is not installed' if ffdec.nil? || !File.exist?(ffdec)
 system(ffdec,'-swfProfile','castle_crashers','-timeout','9999','-exportTimeout','9999','-export','script',dir.to_s,swf.to_s,out: File::NULL,err: File::NULL) unless Dir.exist?(dir)
 
 # sync
-unless options[:skipStructure]
-  if structureMatches
-    # script structure matches the last synced swf, so import current scripts directly
-  else
-    tempDir = Dir.mktmpdir
-    system(ffdec,'-swfProfile','castle_crashers','-timeout','9999','-exportTimeout','9999','-export','script',tempDir.to_s,swf.to_s,out: File::NULL,err: File::NULL)
+if structureMatches
+  # script structure matches the last synced swf, so import current scripts directly
+else
+  tempDir = Dir.mktmpdir
+  system(ffdec,'-swfProfile','castle_crashers','-timeout','9999','-exportTimeout','9999','-export','script',tempDir.to_s,swf.to_s,out: File::NULL,err: File::NULL)
 
-    currentScripts = collectScripts(File.join(dir,'scripts'))
-    tempScripts = collectScripts(File.join(tempDir,'scripts'))
+  currentScripts = collectScripts(File.join(dir,'scripts'))
+  tempScripts = collectScripts(File.join(tempDir,'scripts'))
 
-    currentScripts.each do |type,sources|
-      targets = tempScripts[type]
-      next unless targets && !targets.empty?
+  currentScripts.each do |type,sources|
+    targets = tempScripts[type]
+    next unless targets && !targets.empty?
 
-      sourceByPath = {}
-      sources.each { |source| sourceByPath[relPath(source,dir)] = source }
-      targetByPath = {}
-      targets.each { |target| targetByPath[relPath(target,tempDir)] = target }
+    sourceByPath = {}
+    sources.each { |source| sourceByPath[relPath(source,dir)] = source }
+    targetByPath = {}
+    targets.each { |target| targetByPath[relPath(target,tempDir)] = target }
 
-      used = {}
-      sourceByPath.each do |relative,source|
-        destination = targetByPath[relative]
-        next unless destination
+    used = {}
+    sourceByPath.each do |relative,source|
+      destination = targetByPath[relative]
+      next unless destination
 
-        FileUtils.cp(source,destination)
-        used[destination] = true
-      end
-      remainingSources = sources.reject { |source| targetByPath.key?(relPath(source,dir)) }
-      next if remainingSources.empty?
-
-      remainingTargets = targets.reject { |target| used[target] }
-      sourceData = {}
-      remainingSources.each { |source| sourceData[source] = prepareScript(source) }
-      targetData = {}
-      remainingTargets.each { |target| targetData[target] = prepareScript(target) }
-
-      sortedSources = remainingSources.sort
-      sortedTargets = remainingTargets.sort
-
-      sortedSources.each do |source|
-        best = nil
-        bestScore = -1.0
-
-        lengthA = sourceData[source][:tokens].length
-
-        # prune candidates by size ratio
-        candidates = sortedTargets.select do |destination|
-          next false if used[destination]
-
-          lengthB = targetData[destination][:tokens].length
-          next false if lengthA.zero? || lengthB.zero?
-
-          ratio = lengthA > lengthB ? lengthA.to_f / lengthB : lengthB.to_f / lengthA
-          ratio < 3.0
-        end
-
-        candidates.each do |destination|
-          score = similarity(sourceData[source],targetData[destination])
-
-          if score > bestScore
-            best = destination
-            bestScore = score
-          end
-        end
-
-        next unless best
-
-        next unless bestScore >= 0.5
-
-        sourceRelative = relPath(source,dir)
-        destinationRelative = relPath(best,tempDir)
-        puts "#{sourceRelative} -> #{destinationRelative} (#{bestScore})" unless sourceRelative == destinationRelative
-
-        FileUtils.cp(source,best)
-        used[best] = true
-      end
+      FileUtils.cp(source,destination)
+      used[destination] = true
     end
-    FileUtils.rm_rf(dir)
-    FileUtils.mv(tempDir,dir)
+    remainingSources = sources.reject { |source| targetByPath.key?(relPath(source,dir)) }
+    next if remainingSources.empty?
+
+    remainingTargets = targets.reject { |target| used[target] }
+    sourceData = {}
+    remainingSources.each { |source| sourceData[source] = prepareScript(source) }
+    targetData = {}
+    remainingTargets.each { |target| targetData[target] = prepareScript(target) }
+
+    sortedSources = remainingSources.sort
+    sortedTargets = remainingTargets.sort
+
+    sortedSources.each do |source|
+      best = nil
+      bestScore = -1.0
+
+      lengthA = sourceData[source][:tokens].length
+
+      # prune candidates by size ratio
+      candidates = sortedTargets.select do |destination|
+        next false if used[destination]
+
+        lengthB = targetData[destination][:tokens].length
+        next false if lengthA.zero? || lengthB.zero?
+
+        ratio = lengthA > lengthB ? lengthA.to_f / lengthB : lengthB.to_f / lengthA
+        ratio < 3.0
+      end
+
+      candidates.each do |destination|
+        score = similarity(sourceData[source],targetData[destination])
+
+        if score > bestScore
+          best = destination
+          bestScore = score
+        end
+      end
+
+      next unless best
+
+      next unless bestScore >= 0.5
+
+      sourceRelative = relPath(source,dir)
+      destinationRelative = relPath(best,tempDir)
+      puts "#{sourceRelative} -> #{destinationRelative} (#{bestScore})" unless sourceRelative == destinationRelative
+
+      FileUtils.cp(source,best)
+      used[best] = true
+    end
   end
+  FileUtils.rm_rf(dir)
+  FileUtils.mv(tempDir,dir)
 end
 
 abort 'error: scripts failed to import due to syntax error(s)' unless system(ffdec,'-swfProfile','castle_crashers','-importScript',swf.to_s,swf.to_s,File.join(dir,'scripts'))

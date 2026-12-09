@@ -13,13 +13,14 @@ def readMetadata(dir)
   JSON.parse(File.read(metaFile))
 end
 
-def writeMetadata(dir,swfFilename,swfHash,scriptHash,scriptStructure)
+def writeMetadata(dir,swfFilename,swfHash,scriptHash,scriptStructure,scriptHashes)
   metaFile = File.join(dir,'metadata.json')
   File.write(metaFile,JSON.pretty_generate({
                                              swfFilename: swfFilename,
                                              swfHash: swfHash,
                                              scriptHash: scriptHash,
-                                             scriptStructure: scriptStructure
+                                             scriptStructure: scriptStructure,
+                                             scriptHashes: scriptHashes
                                            }))
 end
 
@@ -182,6 +183,25 @@ def relPath(path, root)
   Pathname.new(path).relative_path_from(Pathname.new(root)).to_s
 end
 
+def sha256File(path)
+  Digest::SHA256.file(path).hexdigest
+end
+
+def normalizedPath(path,root)
+  relPath(path,root).split(File::SEPARATOR).map { |part| part.gsub(/\d+/,'') }.join(File::SEPARATOR)
+end
+
+def pathAffinity(source,target,sourceRoot,targetRoot)
+  sourceRel = relPath(source,sourceRoot)
+  targetRel = relPath(target,targetRoot)
+  score = 0
+  score += 4 if sourceRel == targetRel
+  score += 2 if File.basename(source) == File.basename(target)
+  score += 2 if normalizedPath(source,sourceRoot) == normalizedPath(target,targetRoot)
+  score += 1 if typeKey(source,sourceRoot) == typeKey(target,targetRoot)
+  score
+end
+
 def collectScripts(root)
   scripts = Hash.new { |h,k| h[k] = [] }
   Dir.glob("#{root}/**/*.as") do |f|
@@ -192,6 +212,172 @@ end
 
 def sameFile?(a,b)
   Digest::SHA256.file(a).hexdigest == Digest::SHA256.file(b).hexdigest
+end
+
+def matchScripts(dir,tempDir,currentScripts,tempScripts,previousScriptHashes = nil)
+  sources = currentScripts.values.flatten
+  targets = tempScripts.values.flatten
+  sourceByHash = Hash.new { |hash,key| hash[key] = [] }
+  sources.each { |source| sourceByHash[sha256File(source)] << source }
+  targetHashes = {}
+  targets.each { |target| targetHashes[target] = sha256File(target) }
+
+  previousByHash = Hash.new { |hash,key| hash[key] = [] }
+  if previousScriptHashes.is_a?(Hash)
+    previousScriptHashes.each do |relative,hashes|
+      next unless hashes.is_a?(Hash)
+
+      [hashes['swf'],hashes['source']].compact.uniq.each do |hash|
+        previousByHash[hash] << relative
+      end
+    end
+  end
+
+  usedSources = Set.new
+  matchedTargets = Set.new
+  mappedCount = 0
+  exactCount = 0
+  pathCount = 0
+  similarityCount = 0
+  unmatchedTargets = []
+
+  # reuse the previous script identity when the new SWF still contains the
+  # same script content; this survives sprite/frame ID changes and source edits
+  targets.sort.each do |target|
+    candidates = previousByHash[targetHashes[target]]
+                 .map { |relative| File.join(dir,relative) }
+                 .select { |source| File.file?(source) && !usedSources.include?(source) }
+    next if candidates.empty?
+
+    source = candidates.max_by { |candidate| [pathAffinity(candidate,target,dir,tempDir),candidate] }
+    FileUtils.cp(source,target)
+    usedSources.add(source)
+    matchedTargets.add(target)
+    mappedCount += 1
+  end
+
+  # the new SWF already contains the old script text; if that text exists in
+  # the source directory, the target is already correct
+  targets.sort.each do |target|
+    next if matchedTargets.include?(target)
+
+    hash = targetHashes[target]
+    next unless sourceByHash.key?(hash)
+
+    matchedTargets.add(target)
+    exactCount += 1
+
+    candidates = sourceByHash[hash].reject { |source| usedSources.include?(source) }
+    unless candidates.empty?
+      source = candidates.max_by { |candidate| [pathAffinity(candidate,target,dir,tempDir),candidate] }
+      usedSources.add(source)
+    end
+  end
+
+  # target text does not exist in the source directory: same path likely means
+  # an edited source script
+  targets.sort.each do |target|
+    next if matchedTargets.include?(target)
+
+    targetRelative = relPath(target,tempDir)
+    source = sources.find { |candidate| relPath(candidate,dir) == targetRelative && !usedSources.include?(candidate) }
+    unless source
+      unmatchedTargets << target
+      next
+    end
+
+    FileUtils.cp(source,target)
+    usedSources.add(source)
+    matchedTargets.add(target)
+    pathCount += 1
+  end
+
+  # remaining targets need similarity matching; only unused sources compete
+  unusedSources = sources.reject { |source| usedSources.include?(source) }
+  sourceGroups = unusedSources.group_by { |source| typeKey(source,dir) }
+  targetGroups = unmatchedTargets.group_by { |target| typeKey(target,tempDir) }
+  sourceData = {}
+  unusedSources.each { |source| sourceData[source] = prepareScript(source) }
+  targetData = {}
+  unmatchedTargets.each { |target| targetData[target] = prepareScript(target) }
+
+  targetGroups.each do |type,targetList|
+    groupSources = sourceGroups[type]
+    next unless groupSources && !groupSources.empty?
+
+    pairs = []
+    targetList.each do |target|
+      targetFeatures = targetData[target]
+      targetLength = targetFeatures[:tokens].length
+      next if targetLength.zero?
+
+      groupSources.each do |source|
+        next if usedSources.include?(source)
+
+        sourceLength = sourceData[source][:tokens].length
+        next if sourceLength.zero?
+
+        ratio = targetLength > sourceLength ? targetLength.to_f / sourceLength : sourceLength.to_f / targetLength
+        next unless ratio < 3.0
+
+        score = similarity(sourceData[source],targetFeatures)
+        next unless score >= 0.5
+
+        pairs << [score,pathAffinity(source,target,dir,tempDir),source,target]
+      end
+    end
+
+    pairs.sort_by! { |score,affinity,source,target| [-score,-affinity,source,target] }
+    pairs.each do |score,_affinity,source,target|
+      next if usedSources.include?(source) || matchedTargets.include?(target)
+
+      sourceRelative = relPath(source,dir)
+      targetRelative = relPath(target,tempDir)
+      puts "#{sourceRelative} -> #{targetRelative} (#{score})" unless sourceRelative == targetRelative
+
+      FileUtils.cp(source,target)
+      usedSources.add(source)
+      matchedTargets.add(target)
+      similarityCount += 1
+    end
+  end
+
+  scriptHashes = {}
+  targets.each do |target|
+    relative = relPath(target,tempDir)
+    scriptHashes[relative] = {
+      'swf' => targetHashes[target],
+      'source' => sha256File(target)
+    }
+  end
+
+  unmatchedCount = targets.count { |target| !matchedTargets.include?(target) }
+  unusedCount = sources.count { |source| !usedSources.include?(source) }
+  puts "scripts: #{targets.size} target(s), #{sources.size} source(s); #{mappedCount} mapped, #{exactCount} exact, #{pathCount} path, #{similarityCount} similarity, #{unmatchedCount} unmatched target(s), #{unusedCount} unused source(s)"
+  {
+    mapped: mappedCount,
+    exact: exactCount,
+    path: pathCount,
+    similarity: similarityCount,
+    unmatched: unmatchedCount,
+    unused: unusedCount,
+    scriptHashes: scriptHashes
+  }
+end
+
+def currentScriptHashes(dir,previousScriptHashes = nil)
+  result = {}
+  Dir.glob(File.join(dir,'**','*.as')).each do |file|
+    relative = relPath(file,dir)
+    sourceHash = sha256File(file)
+    previous = previousScriptHashes.is_a?(Hash) ? previousScriptHashes[relative] : nil
+    swfHash = previous.is_a?(Hash) && previous['swf'] ? previous['swf'] : sourceHash
+    result[relative] = {
+      'swf' => swfHash,
+      'source' => sourceHash
+    }
+  end
+  result
 end
 
 usage = "usage: #{File.basename($PROGRAM_NAME)} [options] [swf] [scripts directory]"
@@ -216,19 +402,26 @@ end
 swfFilename = File.basename(swf)
 swfHash = Digest::SHA256.file(swf).hexdigest
 
-currentMetadata = nil
+currentMetadata = readMetadata(dir)
 structureMatches = false
 unless options[:forceSync]
-  currentMetadata = readMetadata(dir)
   if currentMetadata
     abort "error: swf file mismatch (expected '#{currentMetadata['swfFilename']}')" unless currentMetadata['swfFilename'] == swfFilename
     scriptHash = hashScripts(dir)
-    if currentMetadata['swfHash'] == swfHash && currentMetadata['scriptHash'] == scriptHash
+    scriptStructure = structureFingerprint(dir)
+    structureKnown = !currentMetadata['scriptStructure'].nil?
+    if currentMetadata['swfHash'] == swfHash &&
+       currentMetadata['scriptHash'] == scriptHash &&
+       (!structureKnown || currentMetadata['scriptStructure'] == scriptStructure)
+      if !structureKnown || currentMetadata['scriptHashes'].nil?
+        writeMetadata(dir,swfFilename,swfHash,scriptHash,scriptStructure,currentScriptHashes(dir,currentMetadata['scriptHashes']))
+      end
       warn 'swf & scripts are unchanged, skipping sync'
       exit 0
     end
     structureMatches = currentMetadata['swfHash'] == swfHash &&
-                       currentMetadata['scriptStructure'] == structureFingerprint(dir)
+                       structureKnown &&
+                       currentMetadata['scriptStructure'] == scriptStructure
   end
 end
 
@@ -253,82 +446,19 @@ abort 'error: jpexs is not installed' if ffdec.nil? || !File.exist?(ffdec)
 system(ffdec,'-swfProfile','castle_crashers','-timeout','9999','-exportTimeout','9999','-export','script',dir.to_s,swf.to_s,out: File::NULL,err: File::NULL) unless Dir.exist?(dir)
 
 # sync
+scriptHashes = nil
 if structureMatches
   # script structure matches the last synced swf, so import current scripts directly
+  scriptHashes = currentScriptHashes(dir,currentMetadata && currentMetadata['scriptHashes'])
 else
   tempDir = Dir.mktmpdir
   system(ffdec,'-swfProfile','castle_crashers','-timeout','9999','-exportTimeout','9999','-export','script',tempDir.to_s,swf.to_s,out: File::NULL,err: File::NULL)
 
   currentScripts = collectScripts(File.join(dir,'scripts'))
   tempScripts = collectScripts(File.join(tempDir,'scripts'))
+  matchResult = matchScripts(dir,tempDir,currentScripts,tempScripts,currentMetadata && currentMetadata['scriptHashes'])
+  scriptHashes = matchResult[:scriptHashes]
 
-  currentScripts.each do |type,sources|
-    targets = tempScripts[type]
-    next unless targets && !targets.empty?
-
-    sourceByPath = {}
-    sources.each { |source| sourceByPath[relPath(source,dir)] = source }
-    targetByPath = {}
-    targets.each { |target| targetByPath[relPath(target,tempDir)] = target }
-
-    used = {}
-    sourceByPath.each do |relative,source|
-      destination = targetByPath[relative]
-      next unless destination
-
-      FileUtils.cp(source,destination)
-      used[destination] = true
-    end
-    remainingSources = sources.reject { |source| targetByPath.key?(relPath(source,dir)) }
-    next if remainingSources.empty?
-
-    remainingTargets = targets.reject { |target| used[target] }
-    sourceData = {}
-    remainingSources.each { |source| sourceData[source] = prepareScript(source) }
-    targetData = {}
-    remainingTargets.each { |target| targetData[target] = prepareScript(target) }
-
-    sortedSources = remainingSources.sort
-    sortedTargets = remainingTargets.sort
-
-    sortedSources.each do |source|
-      best = nil
-      bestScore = -1.0
-
-      lengthA = sourceData[source][:tokens].length
-
-      # prune candidates by size ratio
-      candidates = sortedTargets.select do |destination|
-        next false if used[destination]
-
-        lengthB = targetData[destination][:tokens].length
-        next false if lengthA.zero? || lengthB.zero?
-
-        ratio = lengthA > lengthB ? lengthA.to_f / lengthB : lengthB.to_f / lengthA
-        ratio < 3.0
-      end
-
-      candidates.each do |destination|
-        score = similarity(sourceData[source],targetData[destination])
-
-        if score > bestScore
-          best = destination
-          bestScore = score
-        end
-      end
-
-      next unless best
-
-      next unless bestScore >= 0.5
-
-      sourceRelative = relPath(source,dir)
-      destinationRelative = relPath(best,tempDir)
-      puts "#{sourceRelative} -> #{destinationRelative} (#{bestScore})" unless sourceRelative == destinationRelative
-
-      FileUtils.cp(source,best)
-      used[best] = true
-    end
-  end
   FileUtils.rm_rf(dir)
   FileUtils.mv(tempDir,dir)
 end
@@ -337,4 +467,4 @@ abort 'error: scripts failed to import due to syntax error(s)' unless system(ffd
 
 newSwfHash = Digest::SHA256.file(swf).hexdigest
 scriptHash = hashScripts(dir)
-writeMetadata(dir,swfFilename,newSwfHash,scriptHash,structureFingerprint(dir))
+writeMetadata(dir,swfFilename,newSwfHash,scriptHash,structureFingerprint(dir),scriptHashes || currentScriptHashes(dir,currentMetadata && currentMetadata['scriptHashes']))

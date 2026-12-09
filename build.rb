@@ -6,6 +6,7 @@ require 'git'
 require 'json'
 require 'optparse'
 require 'parallel'
+require 'pathname'
 require 'securerandom'
 require 'seven_zip_ruby'
 require 'tmpdir'
@@ -211,11 +212,21 @@ def scriptHash(dir)
   digest.hexdigest
 end
 
+def scriptStructure(dir)
+  Dir.glob(File.join(dir,'**','*.as'))
+     .map { |file| Pathname.new(file).relative_path_from(Pathname.new(dir)).to_s }
+     .sort
+     .join('\n')
+end
+
 def scriptsUnchanged?(swfFile,metadataFile)
   metadata = JSON.parse(File.read(metadataFile))
   return false unless metadata['swfHash'] == Digest::SHA256.file(swfFile).hexdigest
 
-  metadata['scriptHash'] == scriptHash(File.dirname(metadataFile))
+  scriptsDir = File.dirname(metadataFile)
+  structureKnown = !metadata['scriptStructure'].nil?
+  metadata['scriptHash'] == scriptHash(scriptsDir) &&
+    (!structureKnown || metadata['scriptStructure'] == scriptStructure(scriptsDir))
 rescue JSON::ParserError, Errno::ENOENT
   false
 end
@@ -225,13 +236,20 @@ def mergeScriptStructure(originalMetadata,metadataFile)
 
   synced = JSON.parse(File.read(metadataFile))
   structure = synced['scriptStructure']
-  return originalMetadata unless structure
+  scriptHashes = synced['scriptHashes']
+  return originalMetadata if structure.nil? && scriptHashes.nil?
 
   original = JSON.parse(originalMetadata)
-  return originalMetadata if original['scriptStructure'] == structure
-
-  original['scriptStructure'] = structure
-  JSON.pretty_generate(original)
+  changed = false
+  if structure && original['scriptStructure'] != structure
+    original['scriptStructure'] = structure
+    changed = true
+  end
+  if scriptHashes && original['scriptHashes'] != scriptHashes
+    original['scriptHashes'] = scriptHashes
+    changed = true
+  end
+  changed ? JSON.pretty_generate(original) : originalMetadata
 rescue JSON::ParserError, Errno::ENOENT
   originalMetadata
 end

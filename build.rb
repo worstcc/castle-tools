@@ -231,29 +231,6 @@ rescue JSON::ParserError, Errno::ENOENT
   false
 end
 
-def mergeScriptStructure(originalMetadata,metadataFile)
-  return originalMetadata unless originalMetadata
-
-  synced = JSON.parse(File.read(metadataFile))
-  structure = synced['scriptStructure']
-  scriptHashes = synced['scriptHashes']
-  return originalMetadata if structure.nil? && scriptHashes.nil?
-
-  original = JSON.parse(originalMetadata)
-  changed = false
-  if structure && original['scriptStructure'] != structure
-    original['scriptStructure'] = structure
-    changed = true
-  end
-  if scriptHashes && original['scriptHashes'] != scriptHashes
-    original['scriptHashes'] = scriptHashes
-    changed = true
-  end
-  changed ? JSON.pretty_generate(original) : originalMetadata
-rescue JSON::ParserError, Errno::ENOENT
-  originalMetadata
-end
-
 def processBsps!
   return unless Dir.exist?(SWFSRCDIR)
   return unless Dir.exist?(SWFDIR)
@@ -434,7 +411,7 @@ def processSwfs!
     modifiedScripts.each do |file,original|
       File.write(file,original)
     end
-    File.write(metadataFile,mergeScriptStructure(originalMetadata,metadataFile)) unless originalMetadata.nil?
+    File.write(metadataFile,originalMetadata) unless originalMetadata.nil?
   end
 
   exit 0 if OPTIONS[:sync]

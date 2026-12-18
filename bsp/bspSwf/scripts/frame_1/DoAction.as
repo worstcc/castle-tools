@@ -394,7 +394,9 @@ function f_QuickDist(x,y,xx,yy) {
   return (x - xx) * (x - xx) + (y - yy) * (y - yy);
 }
 function f_BuildLineList() {
-  var offset = 0.001;
+  // small per-line offset prevents overlapping collinear lines from being dropped
+  // without shifting endpoints enough to leave visible collision gaps
+  var offset = 0.0000001;
   var point = new Object();
   // p_game.bspTemp = new Object();
   // p_game.bspTemp.bsp1 = new Object();
@@ -432,7 +434,7 @@ function f_BuildLineList() {
           temp2.y2 = p2.y;
           temp2.type = temp.n_type;
           lineList.push(temp2);
-          offset += 0.001;
+          offset += 0.0000001;
         }
       } else {
         var line = new lineSegment();
@@ -453,7 +455,7 @@ function f_BuildLineList() {
         line.noTighten = temp.noTighten;
 
         lineList.push(line);
-        offset += 0.001;
+        offset += 0.0000001;
       }
     }
     if(temp.trailnode) {

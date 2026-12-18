@@ -1,12 +1,12 @@
 {
   "swfFilename": "bsp.swf",
-  "swfHash": "e635e25cccec56518d7961d2f6df906b1fccdadeb32f6855c831901a43c2f460",
-  "scriptHash": "7ecd91b533cb8c2f4dbfa81a661ffcc65ad30f261a14d4a6ff6a0020ec5ae840",
+  "swfHash": "d807aebf8add1e32c846a9fc7fc59165d00289cb17292d2fbf261738d9965fc6",
+  "scriptHash": "bf068e09fa5c2c6a1149e33d52f0f95901d0cb5477e7cc7a151095e2224b35d1",
   "scriptStructure": "scripts/frame_1/DoAction.as",
   "scriptHashes": {
     "scripts/frame_1/DoAction.as": {
-      "swf": "5e2e8094ee47507e9bde3152d9ed1a806bd22e3fc60c2ca77ac58ff31333ddb6",
-      "source": "7ecd91b533cb8c2f4dbfa81a661ffcc65ad30f261a14d4a6ff6a0020ec5ae840"
+      "swf": "c681138125583e2cd24bca10840e78401149a7919123e2cfc9de53c83410be78",
+      "source": "bf068e09fa5c2c6a1149e33d52f0f95901d0cb5477e7cc7a151095e2224b35d1"
     }
   }
 }

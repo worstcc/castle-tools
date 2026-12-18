@@ -103,6 +103,13 @@ function f_BuildBSPTree(node,list) {
         backList.push(line);
         frontList.push(line2);
         progressTotal++;
+        break;
+      case 0:
+        // keep overlapping collinear lines instead of dropping them
+        if(vanilla != "true") {
+          frontList.push(line);
+        }
+        break;
     }
   }
   if(frontList.length > 0) {
@@ -363,10 +370,20 @@ function f_GetClosestWaypoint(x) {
 function f_ConvertBSPtoArray(node) {
   node.saveIndex = bspIndex;
   bsp[bspIndex] = 0;
-  bsp[bspIndex + 1] = node.partition.x1;
-  bsp[bspIndex + 2] = node.partition.y1;
-  bsp[bspIndex + 3] = node.partition.x2;
-  bsp[bspIndex + 4] = node.partition.y2;
+  if(vanilla == "true") {
+    bsp[bspIndex + 1] = node.partition.x1;
+    bsp[bspIndex + 2] = node.partition.y1;
+    bsp[bspIndex + 3] = node.partition.x2;
+    bsp[bspIndex + 4] = node.partition.y2;
+  } else {
+    // rotate collision lines slightly so movement endpoints do not land exactly on axis-aligned lines
+    var rotation = 0.00002;
+    var centerX = 0.5;
+    bsp[bspIndex + 1] = node.partition.x1 - node.partition.y1 * rotation;
+    bsp[bspIndex + 2] = node.partition.y1 + (node.partition.x1 - centerX) * rotation;
+    bsp[bspIndex + 3] = node.partition.x2 - node.partition.y2 * rotation;
+    bsp[bspIndex + 4] = node.partition.y2 + (node.partition.x2 - centerX) * rotation;
+  }
   bsp[bspIndex + 5] = node.partition.type;
   if(node.front) {
     bsp[bspIndex + 6] = bspIndex + bspStructSize;
@@ -394,9 +411,7 @@ function f_QuickDist(x,y,xx,yy) {
   return (x - xx) * (x - xx) + (y - yy) * (y - yy);
 }
 function f_BuildLineList() {
-  // small per-line offset prevents overlapping collinear lines from being dropped
-  // without shifting endpoints enough to leave visible collision gaps
-  var offset = 0.0000001;
+  var offset = 0.001;
   var point = new Object();
   // p_game.bspTemp = new Object();
   // p_game.bspTemp.bsp1 = new Object();
@@ -418,12 +433,20 @@ function f_BuildLineList() {
           var t1 = (i / lines) * 2 * Math.PI;
           var t2 = ((i + 1) / lines) * 2 * Math.PI;
           var p1 = new Object();
-          p1.x = (cX - offset) + r * Math.cos(t1);
+          if(vanilla == "true") {
+            p1.x = (cX - offset) + r * Math.cos(t1);
+          } else {
+            p1.x = cX + r * Math.cos(t1);
+          }
           p1.y = cY + r * Math.sin(t1);
           f_LocalToGame(temp,p1);
           var p2 = new Object()
           p2.x = cX + r * Math.cos(t2);
-          p2.y = (cY - offset) + r * Math.sin(t2);
+          if(vanilla == "true") {
+            p2.y = (cY - offset) + r * Math.sin(t2);
+          } else {
+            p2.y = cY + r * Math.sin(t2);
+          }
           f_LocalToGame(temp,p2);
           var temp2 = new lineSegment();
           temp2.one;
@@ -434,7 +457,9 @@ function f_BuildLineList() {
           temp2.y2 = p2.y;
           temp2.type = temp.n_type;
           lineList.push(temp2);
-          offset += 0.0000001;
+          if(vanilla == "true") {
+            offset += 0.001;
+          }
         }
       } else {
         var line = new lineSegment();
@@ -443,19 +468,25 @@ function f_BuildLineList() {
         point.x = 0;
         point.y = 0;
         f_LocalToGame(temp.bsp1,point);
-        line.x1 = point.x - offset;
+        line.x1 = point.x;
         line.y1 = point.y;
         point.x = 0;
         point.y = 0;
         f_LocalToGame(temp.bsp2,point);
         line.x2 = point.x;
-        line.y2 = point.y - offset;
+        line.y2 = point.y;
+        if(vanilla == "true") {
+          line.x1 -= offset;
+          line.y2 -= offset;
+        }
         line.type = temp.n_type;
         // skip tightening, for single lines (exit, function, etc)
         line.noTighten = temp.noTighten;
 
         lineList.push(line);
-        offset += 0.0000001;
+        if(vanilla == "true") {
+          offset += 0.001;
+        }
       }
     }
     if(temp.trailnode) {
